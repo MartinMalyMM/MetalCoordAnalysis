@@ -201,6 +201,23 @@ def add_metal_link(st: gemmi.Structure, atom_metal: Atom, atom_ligand: Atom, nam
     return True
 
 
+def remove_duplicates(items: list[Any], key: Any = None) -> list[Any]:
+    """Remove duplicates from a list, keeping the first occurrence and the original order.
+    Duplicates can arise e.g. from overlapping alternative conformations, when the same
+    restraint is listed in the MetalCoord JSON for more than one metal record.
+    Items are compared by key(item); items with the key None are always kept."""
+    seen = set()
+    unique = []
+    for item in items:
+        k = key(item) if key else item
+        if k is not None:
+            if k in seen:
+                continue
+            seen.add(k)
+        unique.append(item)
+    return unique
+
+
 def main(
     jsonPaths: list[str],
     stPath: str = "",
@@ -322,14 +339,13 @@ def main(
     outputLines: list[str] = []
     outputRestraintsJson: list[dict[str, Any]] = []
     outputLinesCoot: list[str] = []
-    outputLinesPhenix: list[str] = []
+    outputBlocksPhenix: list[str] = []  # one block (bond {...} or angle {...}) per restraint
     outputLinesBuster: list[str] = []
     # Buster: add bond|bcor|angle|plane  <target> <sigma> [<weight>] <atom-1> ... <atom-N>
     # Buster: <chain>|<resnum>:<atmnam>[.<altConf>]
     i_con = 1
     outputLines.append("### RESTRAINTS FROM METALCOORD - BEGINNING ###\n")
     outputLines.append("# Note that this file is not compatible with Coot \n")
-    outputLinesPhenix.append("refinement.geometry_restraints.edits {\n")
     for atom_metal in d:  # for every metal atom
         if not atom_metal["icode"]:
             atom_metal["icode"] = "."
@@ -436,13 +452,15 @@ def main(
                     # atoms from symmetry-related molecules are not included
                     if i == selected_variant and not atom_ligand["ligand"]["symmetry"]:
                         outputLinesBuster.append(line_buster + "\n")
-                        outputLinesPhenix.append("  bond {\n")
-                        outputLinesPhenix.append("    action = *add\n")
-                        outputLinesPhenix.append(f"    atom_selection_1 = {atom_selection_1_phenix}\n")
-                        outputLinesPhenix.append(f"    atom_selection_2 = {atom_selection_2_phenix}\n")
-                        outputLinesPhenix.append(f"    distance_ideal = {atom_ligand['distance'][i]}\n")
-                        outputLinesPhenix.append(f"    sigma = {atom_ligand['std'][i]}\n")
-                        outputLinesPhenix.append("  }\n")
+                        outputBlocksPhenix.append(
+                            "  bond {\n"
+                            "    action = *add\n"
+                            f"    atom_selection_1 = {atom_selection_1_phenix}\n"
+                            f"    atom_selection_2 = {atom_selection_2_phenix}\n"
+                            f"    distance_ideal = {atom_ligand['distance'][i]}\n"
+                            f"    sigma = {atom_ligand['std'][i]}\n"
+                            "  }\n"
+                        )
                     if j >= len(ligand["base"]) and stPath:
                         # create a LINK /_struct_conn in PDB-mmCIF, it's from 'pdb', i.e. neighbourhood
                         if add_metal_link(
@@ -566,7 +584,6 @@ def main(
                     not atom_ligands["ligand1"]["symmetry"]
                     and not atom_ligands["ligand2"]["symmetry"]
                 ):
-                    outputLinesPhenix.append("  angle {\n")
                     if (
                         atom_metal["chain"] == atom_ligands["ligand1"]["chain"]
                         and atom_metal["chain"] == atom_ligands["ligand2"]["chain"]
@@ -577,25 +594,19 @@ def main(
                         and atom_metal["sequence_icode"]
                         == atom_ligands["ligand2"]["sequence_icode"]
                     ):
-                        outputLinesPhenix.append("    action = *change\n")
+                        action_phenix = "*change"
                     else:
-                        outputLinesPhenix.append("    action = *add\n")
-                    outputLinesPhenix.append(
+                        action_phenix = "*add"
+                    outputBlocksPhenix.append(
+                        "  angle {\n"
+                        f"    action = {action_phenix}\n"
                         f"    atom_selection_1 = {atom_selection_1_phenix}\n"
-                    )
-                    outputLinesPhenix.append(
                         f"    atom_selection_2 = {atom_selection_2_phenix}\n"
-                    )
-                    outputLinesPhenix.append(
                         f"    atom_selection_3 = {atom_selection_3_phenix}\n"
-                    )
-                    outputLinesPhenix.append(
                         f"    angle_ideal = {round(atom_ligands['angle'], 2)}\n"
-                    )
-                    outputLinesPhenix.append(
                         f"    sigma = {round(atom_ligands['std'], 2)}\n"
+                        "  }\n"
                     )
-                    outputLinesPhenix.append("  }\n")
             # centroid restraints for grouped ligands (e.g. bidentate carboxylates)
             # only for Servalcat JSON - cannot be expressed in the other formats
             for grouped in ligand.get("grouped_base", []):
@@ -630,7 +641,21 @@ def main(
                     }
                 )
     outputLines.append("### RESTRAINTS FROM METALCOORD - END ###\n")
-    outputLinesPhenix.append("}\n")
+    # Remove duplicate restraints (e.g. from overlapping alternative conformations)
+    # Servalcat keywords: compare only content before # (comment-only lines as whole lines)
+    outputLines = remove_duplicates(
+        outputLines,
+        lambda line: " ".join(line.split("#", 1)[0].split()) or "#" + line.strip(),
+    )
+    outputRestraintsJson = remove_duplicates(
+        outputRestraintsJson, lambda r: json.dumps(r, sort_keys=True)
+    )
+    outputLinesCoot = remove_duplicates(outputLinesCoot)
+    outputLinesBuster = remove_duplicates(outputLinesBuster)
+    outputBlocksPhenix = remove_duplicates(outputBlocksPhenix)
+    outputLinesPhenix = (
+        ["refinement.geometry_restraints.edits {\n"] + outputBlocksPhenix + ["}\n"]
+    )
     with open(outputRestraintsPath, "w", encoding="utf-8") as f:
         f.writelines(outputLines)
     # Servalcat JSON format
